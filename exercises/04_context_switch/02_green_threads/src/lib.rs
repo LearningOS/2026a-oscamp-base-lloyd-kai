@@ -16,30 +16,14 @@
 
 #![cfg(target_arch = "riscv64")]
 
-use core::arch::naked_asm;
+use core::cell::Cell;
+use core::ptr::null_mut;
+use stack_coroutine::switch_context;
+
+pub use stack_coroutine::TaskContext;
 
 /// Per-thread stack size. Slightly larger to avoid overflow under QEMU / test harness.
 const STACK_SIZE: usize = 1024 * 128;
-
-/// Task context (riscv64); layout must match `01_stack_coroutine::TaskContext` and the asm below.
-#[repr(C)]
-#[derive(Debug, Default, Clone)]
-pub struct TaskContext {
-    sp: u64,
-    ra: u64,
-    s0: u64,
-    s1: u64,
-    s2: u64,
-    s3: u64,
-    s4: u64,
-    s5: u64,
-    s6: u64,
-    s7: u64,
-    s8: u64,
-    s9: u64,
-    s10: u64,
-    s11: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThreadState {
@@ -56,58 +40,24 @@ struct GreenThread {
     entry: Option<extern "C" fn()>,
 }
 
-/// Set by the scheduler before switching to a new thread; `thread_wrapper` reads and calls it once.
-static mut CURRENT_THREAD_ENTRY: Option<extern "C" fn()> = None;
-
-/// Wrapper run as the initial `ra` for each green thread: call the user entry (from `CURRENT_THREAD_ENTRY`), then mark Finished and switch back.
+// 首次 ret 到包装函数。包装函数负责在线程入口返回后转交 CPU，因为新栈没有调用者。
 extern "C" fn thread_wrapper() {
-    let entry = unsafe { core::ptr::read(&raw const CURRENT_THREAD_ENTRY) };
-    if let Some(f) = entry {
-        unsafe { CURRENT_THREAD_ENTRY = None };
-        f();
+    let scheduler = SCHEDULER.with(Cell::get);
+    let entry = unsafe {
+        let running = &mut *scheduler;
+        running.threads[running.current]
+            .entry
+            .take()
+            .expect("a new thread must have an entry")
+    };
+    // 拿到函数指针后就结束上面的借用。入口可以调用 yield_now 重新访问调度器。
+    entry();
+    unsafe {
+        let running = &mut *scheduler;
+        running.threads[running.current].state = ThreadState::Finished;
     }
-    thread_finished();
-}
-
-/// Save current callee-saved regs into `old`, load from `new`, then `ret` to `new.ra`.
-/// Zero `a0`/`a1` before `ret` so we don't leak pointers into the new context.
-///
-/// Must be `#[unsafe(naked)]` to prevent the compiler from generating a prologue/epilogue.
-#[unsafe(naked)]
-unsafe extern "C" fn switch_context(_old: &mut TaskContext, _new: &TaskContext) {
-    naked_asm!(
-        "sd sp, 0(a0)",
-        "sd ra, 8(a0)",
-        "sd s0, 16(a0)",
-        "sd s1, 24(a0)",
-        "sd s2, 32(a0)",
-        "sd s3, 40(a0)",
-        "sd s4, 48(a0)",
-        "sd s5, 56(a0)",
-        "sd s6, 64(a0)",
-        "sd s7, 72(a0)",
-        "sd s8, 80(a0)",
-        "sd s9, 88(a0)",
-        "sd s10, 96(a0)",
-        "sd s11, 104(a0)",
-        "ld sp, 0(a1)",
-        "ld ra, 8(a1)",
-        "ld s0, 16(a1)",
-        "ld s1, 24(a1)",
-        "ld s2, 32(a1)",
-        "ld s3, 40(a1)",
-        "ld s4, 48(a1)",
-        "ld s5, 56(a1)",
-        "ld s6, 64(a1)",
-        "ld s7, 72(a1)",
-        "ld s8, 80(a1)",
-        "ld s9, 88(a1)",
-        "ld s10, 96(a1)",
-        "ld s11, 104(a1)",
-        "li a0, 0",
-        "li a1, 0",
-        "ret",
-    );
+    unsafe { Scheduler::schedule_next(scheduler) };
+    unreachable!("a finished green thread must never be scheduled again");
 }
 
 pub struct Scheduler {
@@ -137,52 +87,87 @@ impl Scheduler {
     ///    `sp` must be 16-byte aligned (e.g. `(stack_top - 16) & !15` to leave headroom).
     /// 3. Push a `GreenThread` with this context, state `Ready`, and `entry` stored for the wrapper to call.
     pub fn spawn(&mut self, entry: extern "C" fn()) {
-        todo!("alloc stack, init ctx with ra=thread_wrapper and aligned sp, push GreenThread(Ready, entry)")
+        let stack = vec![0; STACK_SIZE];
+        let top = stack.as_ptr() as usize + stack.len();
+        // 复用栈式协程的 ABI 与切换指令，保存 Vec 以维持栈内存的生命周期。
+        let mut ctx = TaskContext::empty();
+        ctx.init(top, thread_wrapper as *const () as usize);
+        self.threads.push(GreenThread {
+            ctx,
+            state: ThreadState::Ready,
+            _stack: Some(stack),
+            entry: Some(entry),
+        });
     }
 
     /// Run the scheduler until all threads (except the main one) are `Finished`.
-    ///
-    /// 1. Set the global `SCHEDULER` pointer to `self` so that `yield_now` and `thread_finished` can call back.
-    /// 2. Loop: if all threads in `threads[1..]` are `Finished`, break; otherwise call `schedule_next()` (which may switch away and later return).
-    /// 3. Clear `SCHEDULER` when done.
     pub fn run(&mut self) {
-        todo!("set SCHEDULER to self, loop until threads[1..] all Finished, call schedule_next, then clear SCHEDULER")
+        let scheduler = self as *mut Self;
+        // 一套调度器只在当前内核线程中运行，TLS 让不同内核线程的调度器互不干扰。
+        let _active = ActiveScheduler(SCHEDULER.with(|slot| slot.replace(scheduler)));
+        loop {
+            let all_finished = unsafe {
+                (&(*scheduler).threads)[1..]
+                    .iter()
+                    .all(|thread| thread.state == ThreadState::Finished)
+            };
+            if all_finished {
+                return;
+            }
+            unsafe { Self::schedule_next(scheduler) };
+        }
     }
 
-    /// Find the next ready thread (starting from `current + 1` round-robin), mark current as `Ready` (if not `Finished`), mark next as `Running`, set `CURRENT_THREAD_ENTRY` if the next thread has an entry, then switch to it.
-    fn schedule_next(&mut self) {
-        todo!("round-robin find next Ready, set current Ready (if not Finished), next Running, CURRENT_THREAD_ENTRY, then switch_context")
+    // scheduler 来自本内核线程仍在运行的 run 调用。
+    unsafe fn schedule_next(scheduler: *mut Self) {
+        let (old, next) = {
+            let scheduler = unsafe { &mut *scheduler };
+            let current = scheduler.current;
+            let count = scheduler.threads.len();
+            // 从下一槽开始环形扫描，跳过已结束的线程和当前线程。
+            let Some(selected) = (1..count)
+                .map(|step| (current + step) % count)
+                .find(|&index| scheduler.threads[index].state == ThreadState::Ready)
+            else {
+                return;
+            };
+            if scheduler.threads[current].state == ThreadState::Running {
+                scheduler.threads[current].state = ThreadState::Ready;
+            }
+            scheduler.threads[selected].state = ThreadState::Running;
+            scheduler.current = selected;
+            let threads = scheduler.threads.as_mut_ptr();
+            unsafe {
+                (
+                    &raw mut (*threads.add(current)).ctx,
+                    &raw const (*threads.add(selected)).ctx,
+                )
+            }
+        };
+        // 先释放对调度器的 Rust 借用，再切栈。新线程有权重新进入 schedule_next。
+        unsafe { switch_context(old, next) };
     }
 }
 
-impl TaskContext {
-    fn as_mut_ptr(&mut self) -> *mut TaskContext {
-        self as *mut TaskContext
-    }
-    fn as_ptr(&self) -> *const TaskContext {
-        self as *const TaskContext
-    }
+thread_local! {
+    static SCHEDULER: Cell<*mut Scheduler> = const { Cell::new(null_mut()) };
 }
 
-static mut SCHEDULER: *mut Scheduler = std::ptr::null_mut();
+struct ActiveScheduler(*mut Scheduler);
+
+impl Drop for ActiveScheduler {
+    fn drop(&mut self) {
+        // run 结束后恢复进入前的 TLS 状态，也允许在一个绿色线程内运行独立调度器。
+        SCHEDULER.with(|slot| slot.set(self.0));
+    }
+}
 
 /// Current thread voluntarily yields; the scheduler will pick the next ready thread.
 pub fn yield_now() {
-    unsafe {
-        if !SCHEDULER.is_null() {
-            (*SCHEDULER).schedule_next();
-        }
-    }
-}
-
-/// Mark current thread as `Finished` and switch to the next (called by `thread_wrapper` after the user entry returns).
-fn thread_finished() {
-    unsafe {
-        if !SCHEDULER.is_null() {
-            let sched = &mut *SCHEDULER;
-            sched.threads[sched.current].state = ThreadState::Finished;
-            sched.schedule_next();
-        }
+    let scheduler = SCHEDULER.with(Cell::get);
+    if !scheduler.is_null() {
+        // 取到指针后即退出 TLS 闭包。本次调用将在调度器再次选中当前线程时返回。
+        unsafe { Scheduler::schedule_next(scheduler) };
     }
 }
 
@@ -192,7 +177,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
-    /// Tests must run serially: the scheduler uses global state (SCHEDULER, CURRENT_THREAD_ENTRY).
+    /// The tests use global counters for observations.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     static EXEC_ORDER: AtomicU32 = AtomicU32::new(0);

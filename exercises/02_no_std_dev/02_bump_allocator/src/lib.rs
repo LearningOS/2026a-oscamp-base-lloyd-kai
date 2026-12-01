@@ -55,7 +55,7 @@ impl BumpAllocator {
         }
     }
 
-    /// Reset the allocator (free all allocated memory).
+    /// Reset the cursor after all previous allocations have stopped being used.
     pub fn reset(&self) {
         self.next.store(self.heap_start, Ordering::SeqCst);
     }
@@ -63,22 +63,31 @@ impl BumpAllocator {
 
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // TODO: Implement bump allocation
-        //
-        // Steps:
-        // 1. Load current next (use Ordering::SeqCst)
-        // 2. Align next up to layout.align()
-        //    Hint: align_up(addr, align) = (addr + align - 1) & !(align - 1)
-        // 3. Compute allocation end = aligned + layout.size()
-        // 4. If end > heap_end, return null_mut()
-        // 5. Atomically update next to end using compare_exchange
-        //    (if CAS fails, another thread raced — retry in a loop)
-        // 6. Return the aligned address as a pointer
-        todo!()
+        let mask = layout.align() - 1;
+        let mut current = self.next.load(Ordering::Relaxed);
+        loop {
+            // 对齐是向上补齐到 2 的幂的倍数。检查加法避免地址回绕后误判为有空间。
+            let Some(aligned) = current.checked_add(mask).map(|addr| addr & !mask) else {
+                return null_mut();
+            };
+            let Some(end) = aligned.checked_add(layout.size()) else {
+                return null_mut();
+            };
+            if end > self.heap_end {
+                return null_mut();
+            }
+
+            // CAS 成功才取得 [aligned, end)。失败说明游标已变化，要用新游标重算。
+            // 此处只划分内存范围，不发布对象内容，原子更新本身就足以保证不重叠。
+            match self.next.compare_exchange_weak(current, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return aligned as *mut u8,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Bump allocator does not reclaim individual objects — leave empty
+        // 游标只向前推进。单块归还不能回退游标，否则会覆盖后来分配的块。
     }
 }
 

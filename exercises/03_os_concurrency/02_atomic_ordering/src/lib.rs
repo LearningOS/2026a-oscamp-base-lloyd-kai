@@ -13,7 +13,7 @@
 //! When thread A writes with Release, and thread B reads the same location with Acquire,
 //! thread B will see all writes that thread A performed before the Release.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// Use Release-Acquire semantics to safely pass data between two threads.
 ///
@@ -33,45 +33,43 @@ impl FlagChannel {
     }
 
     /// Producer: store data first, then set ready flag.
-    ///
-    /// TODO: Choose correct Ordering
-    /// - What Ordering should be used for writing data?
-    /// - What Ordering should be used for writing ready? (ensuring data writes are visible to consumer)
     pub fn produce(&self, value: u32) {
-        // TODO: Store data (choose appropriate Ordering)
-        // TODO: Set ready = true (choose appropriate Ordering so data writes complete before this)
-        todo!()
+        self.data.store(value, Ordering::Relaxed);
+        // Release 将此前对 data 的写入随 ready 一起发布。
+        self.ready.store(true, Ordering::Release);
     }
 
     /// Consumer: spin-wait for ready flag, then read data.
-    ///
-    /// TODO: Choose correct Ordering
-    /// - What Ordering should be used for reading ready? (ensuring it sees data writes from produce)
-    /// - What Ordering should be used for reading data?
     pub fn consume(&self) -> u32 {
-        // TODO: Spin-wait for ready to become true (choose appropriate Ordering)
-        // TODO: Read data (choose appropriate Ordering)
-        todo!()
+        while !self.ready.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        // Acquire 读到生产者发布的 true 后，随后的 data 读取能看见该轮的值。
+        self.data.load(Ordering::Relaxed)
     }
 
-    /// Reset channel state
+    /// Reset channel state after the previous producer and consumer have finished.
     pub fn reset(&self) {
         self.ready.store(false, Ordering::Relaxed);
         self.data.store(0, Ordering::Relaxed);
     }
 }
 
+const EMPTY: u8 = 0;
+const WRITING: u8 = 1;
+const READY: u8 = 2;
+
 /// A simple once-initializer using SeqCst.
 /// Guarantees `init` is executed only once, and all threads see the initialized value.
 pub struct OnceCell {
-    initialized: AtomicBool,
+    state: AtomicU8,
     value: AtomicU32,
 }
 
 impl OnceCell {
     pub const fn new() -> Self {
         Self {
-            initialized: AtomicBool::new(false),
+            state: AtomicU8::new(EMPTY),
             value: AtomicU32::new(0),
         }
     }
@@ -81,15 +79,23 @@ impl OnceCell {
     ///
     /// Hint: use `compare_exchange` to ensure only one thread succeeds.
     pub fn init(&self, val: u32) -> bool {
-        // TODO: Use compare_exchange to ensure initialization only once
-        // Store value on success
-        todo!()
+        // EMPTY → WRITING 只竞争写入资格。读者在 READY 之前返回 None。
+        if self
+            .state
+            .compare_exchange(EMPTY, WRITING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.value.store(val, Ordering::Relaxed);
+        self.state.store(READY, Ordering::SeqCst); // 存好数据后，再发布状态。
+        true
     }
 
     /// Get value. Returns Some if initialized, otherwise None.
     pub fn get(&self) -> Option<u32> {
-        // TODO: Check initialized flag, then read value
-        todo!()
+        // 读到 READY 的 SeqCst load 也具有 Acquire 语义，能观察到初始化写入。
+        (self.state.load(Ordering::SeqCst) == READY).then(|| self.value.load(Ordering::Relaxed))
     }
 }
 

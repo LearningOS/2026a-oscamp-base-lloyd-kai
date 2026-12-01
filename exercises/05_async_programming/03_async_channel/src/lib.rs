@@ -15,23 +15,48 @@ use tokio::sync::mpsc;
 ///
 /// Hint: Set channel capacity to items.len().max(1)
 pub async fn producer_consumer(items: Vec<String>) -> Vec<String> {
-    // TODO: Create channel with mpsc::channel
-    // TODO: Spawn producer task: iterate through items, send each one
-    // TODO: Spawn consumer task: loop recv until channel closes, collect results
-    // TODO: Wait for consumer to complete and return results
-    todo!()
+    // Tokio 的有界通道要求非零容量。空输入仍由发送端关闭来通知消费者结束。
+    let (sender, mut receiver) = mpsc::channel(items.len().max(1));
+    let producer = tokio::spawn(async move {
+        for item in items {
+            sender.send(item).await.unwrap();
+        }
+    });
+    let consumer = tokio::spawn(async move {
+        let mut results = Vec::new();
+        // 暂时没数据时挂起当前任务。发送端关闭且缓冲区读空后才返回 None。
+        while let Some(item) = receiver.recv().await {
+            results.push(item);
+        }
+        results
+    });
+    producer.await.unwrap();
+    consumer.await.unwrap()
 }
 
 /// Fan‑in pattern: multiple producers, one consumer.
 /// Create `n_producers` producers, each sending `"producer {id}: message"`.
 /// Consumer collects all messages, sorts them, and returns.
 pub async fn fan_in(n_producers: usize) -> Vec<String> {
-    // TODO: Create mpsc channel
-    // TODO: Spawn n_producers producer tasks
-    //       Each sends format!("producer {id}: message")
-    // TODO: Drop the original sender (important! otherwise channel won't close)
-    // TODO: Consumer loops receiving, collects and sorts
-    todo!()
+    // 有界缓冲区满时，send.await 暂停相应生产者，让消费者先取走消息。
+    let (sender, mut receiver) = mpsc::channel(n_producers.clamp(1, 16));
+    let mut producers = Vec::with_capacity(n_producers);
+    for id in 0..n_producers {
+        let sender = sender.clone();
+        producers.push(tokio::spawn(async move {
+            sender.send(format!("producer {id}: message")).await.unwrap();
+        }));
+    }
+    drop(sender); // 确保最后一个生产者离开时通道能关闭。
+    let mut results = Vec::with_capacity(n_producers);
+    while let Some(item) = receiver.recv().await {
+        results.push(item);
+    }
+    for producer in producers {
+        producer.await.unwrap();
+    }
+    results.sort_unstable(); // 生产者各自调度，返回值按题目要求统一排序。
+    results
 }
 
 #[cfg(test)]

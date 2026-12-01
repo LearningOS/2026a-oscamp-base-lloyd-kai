@@ -10,6 +10,7 @@
 //! - Why manual lock/unlock is unsafe (forgetting unlock, panic without release)
 
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,8 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 /// Automatically releases the lock when SpinGuard is dropped.
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    // 守卫相当于独占借用 T。标记让它的 Send/Sync 约束也反映这种借用。
+    data: PhantomData<&'a mut T>,
 }
 
 impl<T> SpinLock<T> {
@@ -36,38 +39,39 @@ impl<T> SpinLock<T> {
     }
 
     /// Acquire lock, returning SpinGuard.
-    ///
-    /// TODO: Spin-wait to acquire lock (compare_exchange), return SpinGuard on success.
     pub fn lock(&self) -> SpinGuard<'_, T> {
-        // TODO: Spin-wait to acquire lock
-        // TODO: Return SpinGuard { lock: self }
-        todo!()
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        // 解锁责任随守卫返回。通过守卫访问时，当前线程仍拥有临界区。
+        SpinGuard { lock: self, data: PhantomData }
     }
 }
 
-// TODO: Implement Deref trait for SpinGuard
-// Return &T, obtained via self.lock.data.get()
 impl<T> Deref for SpinGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        // 引用的生命周期来自守卫的借用，引用的有效期不会越过解锁。
+        unsafe { &*self.lock.data.get() }
     }
 }
 
-// TODO: Implement DerefMut trait for SpinGuard
-// Return &mut T
 impl<T> DerefMut for SpinGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        todo!()
+        // 持锁排除其他线程，&mut self 还排除了同一守卫上的其他借用。
+        unsafe { &mut *self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop trait for SpinGuard
-// Set lock.locked to false (Release ordering)
 impl<T> Drop for SpinGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        // 离开作用域时自动解锁，并把临界区中的修改发布给下一位持有者。
+        self.lock.locked.store(false, Ordering::Release);
     }
 }
 

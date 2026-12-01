@@ -31,8 +31,9 @@
 //! Each function includes a `TODO` comment indicating where you need to write code.
 //! Run `cargo test` to check your implementations.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use std::thread;
 
 /// Execute the given shell command and return its stdout output.
 ///
@@ -49,11 +50,8 @@ use std::process::{Command, Stdio};
 /// 3. Call `.output()` to execute the child and obtain its `Output`.
 /// 4. Convert the `stdout` field (a `Vec<u8>`) into a `String`.
 pub fn run_command(program: &str, args: &[&str]) -> String {
-    // TODO: Use Command::new to create process
-    // TODO: Set stdout to Stdio::piped()
-    // TODO: Execute with .output() and get output
-    // TODO: Convert stdout to String and return
-    todo!()
+    // 两个入口共享启动和解码逻辑。这个入口按题目约定直接返回字符串。
+    run_command_with_result(program, args).unwrap()
 }
 
 /// Write data to child process (cat) stdin via pipe and read its stdout output.
@@ -82,14 +80,9 @@ pub fn run_command(program: &str, args: &[&str]) -> String {
 /// 3. Write `input` bytes to the child's stdin (`child.stdin.take().unwrap().write_all(...)`).
 /// 4. Drop the stdin handle (explicit `drop` or let it go out of scope) to close the pipe.
 /// 5. Read the child's stdout (`child.stdout.take().unwrap().read_to_string(...)`).
-/// 6. Wait for the child to exit with `.wait()` (or rely on drop‑wait).
+/// 6. Reap the child with `.wait_with_output()`.
 pub fn pipe_through_cat(input: &str) -> String {
-    // TODO: Create "cat" command, set stdin and stdout to piped
-    // TODO: Spawn process
-    // TODO: Write input to child process stdin
-    // TODO: Drop stdin to close pipe (otherwise cat won't exit)
-    // TODO: Read output from child process stdout
-    todo!()
+    pipe_input(Command::new("cat"), input).unwrap()
 }
 
 /// Get child process exit code.
@@ -107,10 +100,9 @@ pub fn pipe_through_cat(input: &str) -> String {
 /// 3. Use `.code()` to get the exit code as `Option<i32>`.
 /// 4. If the child terminated normally, return the exit code; otherwise return a default.
 pub fn get_exit_code(command: &str) -> i32 {
-    // TODO: Use Command::new("sh").args(["-c", command])
-    // TODO: Execute and get status
-    // TODO: Return exit code
-    todo!()
+    // 此入口接收 shell 命令字符串。status 等待子进程退出并回收其资源。
+    let status = Command::new("sh").args(["-c", command]).status().unwrap();
+    status.code().unwrap_or(-1) // 被信号终止的进程没有正常退出码。
 }
 
 /// Execute the given shell command and return its stdout output as a `Result`.
@@ -133,11 +125,12 @@ pub fn get_exit_code(command: &str) -> i32 {
 /// 3. Call `.output()` and propagate any `io::Error`.
 /// 4. Convert `stdout` to `String` with `String::from_utf8`; if that fails, map to an `io::Error`.
 pub fn run_command_with_result(program: &str, args: &[&str]) -> io::Result<String> {
-    // TODO: Use Command::new to create process
-    // TODO: Set stdout to Stdio::piped()
-    // TODO: Execute with .output() and handle Result
-    // TODO: Convert stdout to String with from_utf8, mapping errors to io::Error
-    todo!()
+    // 逐项传参可保留空格等字符。output 读取子进程输出并等待它退出。
+    let output = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .output()?;
+    String::from_utf8(output.stdout).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Interact with `grep` via bidirectional pipes, filtering lines that contain a pattern.
@@ -161,13 +154,23 @@ pub fn run_command_with_result(program: &str, args: &[&str]) -> io::Result<Strin
 /// 7. Return the concatenated matching lines as a single `String`.
 ///
 pub fn pipe_through_grep(pattern: &str, input: &str) -> String {
-    // TODO: Create "grep" command with pattern, set stdin and stdout to piped
-    // TODO: Spawn process
-    // TODO: Write input lines to child stdin
-    // TODO: Drop stdin to close pipe
-    // TODO: Read output from child stdout line by line
-    // TODO: Collect and return matching lines
-    todo!()
+    let mut command = Command::new("grep");
+    command.args(["-e", pattern]); // -e 声明下一个参数是模式，允许模式以 '-' 开头。
+    pipe_input(command, input).unwrap()
+}
+
+fn pipe_input(mut command: Command, input: &str) -> io::Result<String> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let output = thread::scope(|scope| {
+        // 管道缓冲区有限。写入与读取必须同时进行，否则大量输入会使两端互相等待。
+        let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
+        // 写线程退出时关闭 stdin，让子进程读到 EOF。当前线程排空 stdout 并回收子进程。
+        let output = child.wait_with_output();
+        writer.join().unwrap()?;
+        output
+    })?;
+    String::from_utf8(output.stdout).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]

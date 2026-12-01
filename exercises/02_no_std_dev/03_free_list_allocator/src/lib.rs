@@ -37,7 +37,11 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Free block header, stored at the beginning of each free memory block
 struct FreeBlock {
@@ -46,92 +50,106 @@ struct FreeBlock {
 }
 
 pub struct FreeListAllocator {
-    heap_start: usize,
     heap_end: usize,
     /// Bump pointer: unallocated region starts here
-    bump_next: core::sync::atomic::AtomicUsize,
-    /// Free list head (protected by Mutex in test, UnsafeCell otherwise)
-    #[cfg(test)]
-    free_list: std::sync::Mutex<*mut FreeBlock>,
-    #[cfg(not(test))]
-    free_list: core::cell::UnsafeCell<*mut FreeBlock>,
+    bump_next: AtomicUsize,
+    free_list: UnsafeCell<*mut FreeBlock>,
+    free_list_locked: AtomicBool,
 }
 
-#[cfg(test)]
+// 安全性：allocator 独占堆区，链表只在持锁时访问，游标使用原子操作。
 unsafe impl Send for FreeListAllocator {}
-#[cfg(test)]
-unsafe impl Sync for FreeListAllocator {}
-#[cfg(not(test))]
-unsafe impl Send for FreeListAllocator {}
-#[cfg(not(test))]
 unsafe impl Sync for FreeListAllocator {}
 
 impl FreeListAllocator {
     /// # Safety
-    /// `heap_start..heap_end` must be a valid readable and writable memory region.
+    /// `heap_start..heap_end` must remain valid and exclusively owned by this
+    /// allocator for its entire lifetime.
     pub unsafe fn new(heap_start: usize, heap_end: usize) -> Self {
         Self {
-            heap_start,
             heap_end,
-            bump_next: core::sync::atomic::AtomicUsize::new(heap_start),
-            #[cfg(test)]
-            free_list: std::sync::Mutex::new(null_mut()),
-            #[cfg(not(test))]
-            free_list: core::cell::UnsafeCell::new(null_mut()),
+            bump_next: AtomicUsize::new(heap_start),
+            free_list: UnsafeCell::new(null_mut()),
+            free_list_locked: AtomicBool::new(false),
         }
     }
 
-    #[cfg(test)]
-    fn free_list_head(&self) -> *mut FreeBlock {
-        *self.free_list.lock().unwrap()
+    fn with_free_list<R>(&self, update: impl FnOnce(&mut *mut FreeBlock) -> R) -> R {
+        // 扫描和摘链必须共用一把锁。否则两个线程可能取走同一个空闲块。
+        while self
+            .free_list_locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spin_loop();
+        }
+        // 持有自旋锁期间独占链表。两个内部操作只处理节点和地址，无需再分配内存。
+        let result = update(unsafe { &mut *self.free_list.get() });
+        self.free_list_locked.store(false, Ordering::Release);
+        result
     }
 
-    #[cfg(test)]
-    fn set_free_list_head(&self, head: *mut FreeBlock) {
-        *self.free_list.lock().unwrap() = head;
-    }
-
-    #[cfg(not(test))]
-    fn free_list_head(&self) -> *mut FreeBlock {
-        unsafe { *self.free_list.get() }
-    }
-
-    #[cfg(not(test))]
-    fn set_free_list_head(&self, head: *mut FreeBlock) {
-        unsafe { *self.free_list.get() = head }
+    fn block_size(layout: Layout) -> usize {
+        // 每块释放后都要能容纳链表节点。舍入大小使分割后的尾块也对齐。
+        layout.size().max(size_of::<FreeBlock>()).next_multiple_of(align_of::<FreeBlock>())
     }
 }
 
 unsafe impl GlobalAlloc for FreeListAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // Ensure block is at least large enough to hold a FreeBlock header (for future dealloc)
-        let size = layout.size().max(core::mem::size_of::<FreeBlock>());
-        let align = layout.align().max(core::mem::align_of::<FreeBlock>());
+        let size = Self::block_size(layout);
+        let mask = layout.align().max(align_of::<FreeBlock>()) - 1;
+        let reused = self.with_free_list(|head| unsafe {
+            // link 指向存放当前节点地址的槽位，写它即可摘除表头或中间节点。
+            let mut link: *mut *mut FreeBlock = head;
+            while !(*link).is_null() {
+                let node = *link;
+                if node.addr() & mask == 0 && (*node).size >= size {
+                    let remainder = (*node).size - size;
+                    *link = (*node).next;
+                    if remainder >= size_of::<FreeBlock>() {
+                        // 保留能独立存放头部的尾块，后续小分配仍能使用这段内存。
+                        let tail = node.cast::<u8>().add(size).cast::<FreeBlock>();
+                        tail.write(FreeBlock { size: remainder, next: *link });
+                        *link = tail;
+                    }
+                    return node.cast::<u8>();
+                }
+                link = core::ptr::addr_of_mut!((*node).next);
+            }
+            null_mut()
+        });
+        if !reused.is_null() {
+            return reused;
+        }
 
-        // TODO: Step 1 — traverse free_list, find a suitable block (first-fit)
-        //
-        // Hints:
-        // - Use prev_ptr and curr to traverse the list
-        // - Check if curr address satisfies align, and (*curr).size >= size
-        // - If found, remove it from the list (update prev's next or the free_list head)
-        // - Return curr as *mut u8
-
-        // TODO: Step 2 — no suitable block in free_list, allocate from bump region
-        //
-        // Same logic as 02_bump_allocator's alloc
-        todo!()
+        // 空闲链表没有匹配的块，再从从未分配过的区域用 CAS 预留新空间。
+        let mut current = self.bump_next.load(Ordering::Relaxed);
+        loop {
+            let Some(aligned) = current.checked_add(mask).map(|addr| addr & !mask) else {
+                return null_mut();
+            };
+            let Some(end) = aligned.checked_add(size) else {
+                return null_mut();
+            };
+            if end > self.heap_end {
+                return null_mut();
+            }
+            match self.bump_next.compare_exchange_weak(current, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return aligned as *mut u8,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let size = layout.size().max(core::mem::size_of::<FreeBlock>());
-
-        // TODO: Insert the freed block at the head of free_list
-        //
-        // Steps:
-        // 1. Cast ptr to *mut FreeBlock
-        // 2. Write FreeBlock { size, next: current list head }
-        // 3. Update free_list head to ptr
-        todo!()
+        let size = Self::block_size(layout);
+        self.with_free_list(|head| unsafe {
+            // 调用者已经交回此块。把元数据写进原空间，无需为释放再请求内存。
+            let node = ptr.cast::<FreeBlock>();
+            node.write(FreeBlock { size, next: *head });
+            *head = node;
+        });
     }
 }
 

@@ -143,6 +143,9 @@ dependencies = [
 [[package]]
 name = "green_threads"
 version = "0.1.0"
+dependencies = [
+ "stack_coroutine",
+]
 
 [[package]]
 name = "hashbrown"

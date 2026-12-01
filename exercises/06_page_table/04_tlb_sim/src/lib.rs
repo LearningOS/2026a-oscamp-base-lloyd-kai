@@ -38,6 +38,11 @@ impl TlbEntry {
             flags: 0,
         }
     }
+
+    fn matches(&self, vpn: u64, asid: u16) -> bool {
+        // 不同进程可能使用相同 VPN。有效项必须同时匹配地址空间和页号。
+        self.valid && self.vpn == vpn && self.asid == asid
+    }
 }
 
 /// TLB 统计信息
@@ -88,10 +93,13 @@ impl Tlb {
     ///
     /// 返回匹配条目的 `ppn`，未命中返回 None。
     pub fn lookup(&mut self, vpn: u64, asid: u16) -> Option<u64> {
-        // TODO: 遍历 self.entries，查找 valid && vpn 匹配 && asid 匹配的条目
-        // 命中：self.stats.hits += 1，返回 Some(entry.ppn)
-        // 未命中：self.stats.misses += 1，返回 None
-        todo!()
+        if let Some(entry) = self.entries.iter().find(|entry| entry.matches(vpn, asid)) {
+            self.stats.hits += 1;
+            Some(entry.ppn)
+        } else {
+            self.stats.misses += 1;
+            None // 让调用者回退到页表查询。
+        }
     }
 
     /// 将一条新映射插入 TLB。
@@ -101,44 +109,52 @@ impl Tlb {
     /// 2. 否则，写入 `fifo_ptr` 指向的位置
     /// 3. 将 `fifo_ptr` 前进到下一个位置（循环：`(fifo_ptr + 1) % capacity`）
     pub fn insert(&mut self, vpn: u64, ppn: u64, asid: u16, flags: u64) {
-        // TODO: 实现 TLB 插入
-        // 提示：
-        //   先查找已有条目：
-        //   for entry in &mut self.entries {
-        //       if entry.valid && entry.vpn == vpn && entry.asid == asid { 更新并返回 }
-        //   }
-        //   写入 fifo_ptr 位置，然后推进指针
-        todo!()
+        if self.capacity == 0 {
+            return; // 容量为零时只有页表查询，也避免对零取模。
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.matches(vpn, asid)) {
+            // 更新现有项不改变它进入缓存的时间，FIFO 指针保持原位。
+            entry.ppn = ppn;
+            entry.flags = flags;
+            return;
+        }
+        self.entries[self.fifo_ptr] = TlbEntry { valid: true, asid, vpn, ppn, flags };
+        self.fifo_ptr = (self.fifo_ptr + 1) % self.capacity;
     }
 
     /// 刷新整个 TLB（将所有条目标记为无效）。
     ///
     /// 这对应于 RISC-V 的 `sfence.vma`（不带参数）操作。
     pub fn flush_all(&mut self) {
-        // TODO: 将所有条目的 valid 设为 false
-        todo!()
+        // 标为无效即可。旧值留在槽位中，查找时不会再使用它们。
+        for entry in &mut self.entries {
+            entry.valid = false;
+        }
     }
 
     /// 刷新指定虚拟页的 TLB 条目。
     ///
     /// 对应 `sfence.vma vaddr`：只刷新匹配 `vpn` 的条目（任意 ASID）。
     pub fn flush_by_vpn(&mut self, vpn: u64) {
-        // TODO: 将所有 vpn 匹配的条目标记为无效
-        todo!()
+        // 一个虚拟页号可能出现在多个 ASID。这里覆盖该 VPN 的全部缓存项。
+        for entry in self.entries.iter_mut().filter(|entry| entry.vpn == vpn) {
+            entry.valid = false;
+        }
     }
 
     /// 刷新指定地址空间（ASID）的所有 TLB 条目。
     ///
     /// 对应 `sfence.vma zero, asid`：刷新该 ASID 的所有条目。
     pub fn flush_by_asid(&mut self, asid: u16) {
-        // TODO: 将所有 asid 匹配的条目标记为无效
-        todo!()
+        // 回收或更新一个地址空间时，其他地址空间的缓存仍然可以使用。
+        for entry in self.entries.iter_mut().filter(|entry| entry.asid == asid) {
+            entry.valid = false;
+        }
     }
 
     /// 返回当前有效条目的数量。
     pub fn valid_count(&self) -> usize {
-        // TODO: 统计 valid == true 的条目数
-        todo!()
+        self.entries.iter().filter(|entry| entry.valid).count()
     }
 }
 
@@ -175,8 +191,18 @@ impl Mmu {
 
     /// 在页表中添加一条映射。
     pub fn add_mapping(&mut self, asid: u16, vpn: u64, ppn: u64, flags: u64) {
-        self.page_table
-            .push((asid, PageMapping { vpn, ppn, flags }));
+        let new = PageMapping { vpn, ppn, flags };
+        if let Some((_, mapping)) = self.page_table.iter_mut().find(|(space, mapping)| {
+            *space == asid && mapping.vpn == vpn
+        }) {
+            *mapping = new;
+            // 更新页表时同步废弃旧的缓存翻译，下一次访问才会读到新 PPN。
+            if let Some(entry) = self.tlb.entries.iter_mut().find(|entry| entry.matches(vpn, asid)) {
+                entry.valid = false;
+            }
+        } else {
+            self.page_table.push((asid, new));
+        }
     }
 
     /// 切换当前地址空间（ASID）。
@@ -193,8 +219,16 @@ impl Mmu {
     /// 4. 页表命中 → 回填 TLB（insert），返回 Some(ppn)
     /// 5. 页表未命中 → 返回 None（缺页）
     pub fn translate(&mut self, vpn: u64) -> Option<u64> {
-        // TODO: 实现 TLB + 页表的二级查找
-        todo!()
+        let asid = self.current_asid;
+        if let Some(ppn) = self.tlb.lookup(vpn, asid) {
+            return Some(ppn);
+        }
+        // TLB miss 只说明缓存中没有。页表存在映射时回填，下一次可走快路径。
+        let (_, mapping) = self.page_table.iter().find(|(space, entry)| {
+            *space == asid && entry.vpn == vpn
+        })?;
+        self.tlb.insert(vpn, mapping.ppn, asid, mapping.flags);
+        Some(mapping.ppn)
     }
 }
 
@@ -338,6 +372,18 @@ mod tests {
     }
 
     // ──────── MMU 集成测试 ────────
+
+    #[test]
+    fn test_mmu_remap_discards_cached_ppn() {
+        let mut mmu = Mmu::new(4);
+        mmu.switch_asid(1);
+        mmu.add_mapping(1, 0x100, 0x200, 0x7);
+        assert_eq!(mmu.translate(0x100), Some(0x200)); // 先缓存旧映射。
+
+        mmu.add_mapping(1, 0x100, 0x300, 0x7);
+        assert_eq!(mmu.translate(0x100), Some(0x300));
+        assert_eq!(mmu.tlb.stats.misses, 2);
+    }
 
     #[test]
     fn test_mmu_basic_translate() {

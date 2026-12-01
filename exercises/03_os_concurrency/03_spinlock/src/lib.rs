@@ -18,6 +18,7 @@ pub struct SpinLock<T> {
     data: UnsafeCell<T>,
 }
 
+// T 的独占访问权会在各线程间移交，所以 T 必须实现 Send。
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
@@ -31,32 +32,36 @@ impl<T> SpinLock<T> {
 
     /// Acquire lock, returning a mutable reference to inner data.
     ///
-    /// TODO: Use compare_exchange to spin until lock is acquired
-    /// 1. In a loop, try to change locked from false to true
-    /// 2. Success uses Acquire ordering, failure uses Relaxed
-    /// 3. On failure call `core::hint::spin_loop()` to hint CPU
-    /// 4. On success return `&mut *self.data.get()`
-    ///
-    /// # Safety
-    /// Caller must ensure `unlock` is called after using the data.
+    /// The caller releases the lock manually using `unlock` after using the reference.
     pub fn lock(&self) -> &mut T {
-        // TODO
-        todo!()
+        loop {
+            if let Some(data) = self.try_lock() {
+                return data;
+            }
+            // 临界区短时可以自旋等待，给 CPU 发出忙等提示。
+            std::hint::spin_loop();
+        }
     }
 
     /// Release lock.
     ///
-    /// TODO: Set locked to false (using Release ordering)
-    pub fn unlock(&self) {
-        // TODO
-        todo!()
+    /// # Safety
+    /// The caller must hold this lock and must have finished using the
+    /// mutable reference returned by `lock` or `try_lock`.
+    pub unsafe fn unlock(&self) {
+        // 提前解锁会让下一位持有者和旧引用同时访问数据，所以此入口需要 unsafe。
+        self.locked.store(false, Ordering::Release);
     }
 
     /// Try to acquire lock without spinning.
     /// Returns Some(&mut T) on success, None if lock is busy.
     pub fn try_lock(&self) -> Option<&mut T> {
-        // TODO: Single compare_exchange attempt
-        todo!()
+        // 检查空闲与占用合为一次 CAS。Acquire 接上前一位持有者的 Release。
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // 获取成功后只有持锁者能取到可变引用，unlock 的契约保证其独占性。
+        Some(unsafe { &mut *self.data.get() })
     }
 }
 
@@ -72,18 +77,18 @@ mod tests {
         {
             let data = lock.lock();
             *data = 42;
-            lock.unlock();
+            unsafe { lock.unlock() }; // 当前线程持锁，且已结束使用 data。
         }
         let data = lock.lock();
         assert_eq!(*data, 42);
-        lock.unlock();
+        unsafe { lock.unlock() };
     }
 
     #[test]
     fn test_try_lock() {
         let lock = SpinLock::new(0u32);
         assert!(lock.try_lock().is_some());
-        lock.unlock();
+        unsafe { lock.unlock() };
     }
 
     #[test]
@@ -97,7 +102,7 @@ mod tests {
                 for _ in 0..1000 {
                     let data = l.lock();
                     *data += 1;
-                    l.unlock();
+                    unsafe { l.unlock() };
                 }
             }));
         }
@@ -108,7 +113,7 @@ mod tests {
 
         let data = lock.lock();
         assert_eq!(*data, 10000);
-        lock.unlock();
+        unsafe { lock.unlock() };
     }
 
     #[test]
@@ -121,7 +126,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let data = l.lock();
                 data.push(i);
-                l.unlock();
+                unsafe { l.unlock() };
             }));
         }
 
@@ -133,6 +138,6 @@ mod tests {
         let mut sorted = data.clone();
         sorted.sort();
         assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
-        lock.unlock();
+        unsafe { lock.unlock() };
     }
 }

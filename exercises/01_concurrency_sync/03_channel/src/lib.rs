@@ -14,11 +14,16 @@ use std::thread;
 /// Create a producer thread that sends each element from items into the channel.
 /// The main thread receives all messages and returns them.
 pub fn simple_send_recv(items: Vec<String>) -> Vec<String> {
-    // TODO: Create channel
-    // TODO: Spawn thread to send each element in items
-    // TODO: In main thread, receive all messages and collect into Vec
-    // Hint: When all Senders are dropped, recv() returns Err
-    todo!()
+    let (sender, receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        for item in items {
+            sender.send(item).unwrap(); // String 的所有权经通道交给接收方。
+        }
+    });
+    // 唯一的发送端释放、队列取空后，迭代才结束。单个发送者的次序会保留。
+    let result = receiver.into_iter().collect();
+    worker.join().unwrap();
+    result
 }
 
 /// Create `n_producers` producer threads, each sending a message in format `"msg from {id}"`.
@@ -26,11 +31,21 @@ pub fn simple_send_recv(items: Vec<String>) -> Vec<String> {
 ///
 /// Hint: Use `tx.clone()` to create multiple senders. Note that the original tx must also be dropped.
 pub fn multi_producer(n_producers: usize) -> Vec<String> {
-    // TODO: Create channel
-    // TODO: Clone a sender for each producer
-    // TODO: Remember to drop the original sender, otherwise receiver won't finish
-    // TODO: Collect all messages and sort
-    todo!()
+    let (sender, receiver) = mpsc::channel();
+    let mut workers = Vec::with_capacity(n_producers);
+    for id in 0..n_producers {
+        let sender = sender.clone(); // 每个克隆写入同一条队列。
+        workers.push(thread::spawn(move || {
+            sender.send(format!("msg from {id}")).unwrap();
+        }));
+    }
+    drop(sender); // 主线程也应关闭发送端，零生产者时接收迭代才能立即结束。
+    let mut result: Vec<_> = receiver.into_iter().collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    result.sort_unstable(); // 不同生产者的消息到达顺序由线程调度决定。
+    result
 }
 
 #[cfg(test)]

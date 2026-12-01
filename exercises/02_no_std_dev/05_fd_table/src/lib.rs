@@ -48,42 +48,45 @@ pub trait File: Send + Sync {
 
 /// File descriptor table
 pub struct FdTable {
-    // TODO: Design the internal structure
-    // Hint: use Vec<Option<Arc<dyn File>>>
-    //       the index is the fd number, None means the fd is closed or unallocated
+    // 下标就是 fd。None 表示空槽，多个槽可持有同一个文件对象的 Arc。
+    slots: Vec<Option<Arc<dyn File>>>,
 }
 
 impl FdTable {
     /// Create an empty fd table
     pub fn new() -> Self {
-        // TODO
-        todo!()
+        Self { slots: Vec::new() }
     }
 
     /// Allocate a new fd, return the fd number.
     ///
     /// Prefers reusing the smallest closed fd number; if no free slot, appends to the end.
     pub fn alloc(&mut self, file: Arc<dyn File>) -> usize {
-        // TODO
-        todo!()
+        // 从低到高找空槽，保持 Unix 分配最低可用描述符的约定。
+        if let Some(fd) = self.slots.iter().position(Option::is_none) {
+            self.slots[fd] = Some(file);
+            return fd;
+        }
+        let fd = self.slots.len();
+        self.slots.push(Some(file));
+        fd
     }
 
     /// Get the file object for an fd. Returns None if the fd doesn't exist or is closed.
     pub fn get(&self, fd: usize) -> Option<Arc<dyn File>> {
-        // TODO
-        todo!()
+        // Arc 克隆只增加引用计数。即使随后关闭 fd，此次取得的文件引用仍然有效。
+        self.slots.get(fd)?.as_ref().cloned()
     }
 
     /// Close an fd. Returns true on success, false if the fd doesn't exist or is already closed.
     pub fn close(&mut self, fd: usize) -> bool {
-        // TODO
-        todo!()
+        // take 留下空槽并释放该引用。保留槽位可以维持其他已打开 fd 的编号。
+        self.slots.get_mut(fd).is_some_and(|slot| slot.take().is_some())
     }
 
     /// Return the number of currently allocated fds (excluding closed ones)
     pub fn count(&self) -> usize {
-        // TODO
-        todo!()
+        self.slots.iter().flatten().count() // 空槽只占表位置，不占已打开文件数。
     }
 }
 

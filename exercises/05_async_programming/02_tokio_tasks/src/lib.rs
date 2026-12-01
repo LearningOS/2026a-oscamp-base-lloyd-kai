@@ -14,10 +14,15 @@ use tokio::time::{sleep, Duration};
 ///
 /// Hint: Create `tokio::spawn` task for each i, collect JoinHandle, await them sequentially.
 pub async fn concurrent_squares(n: usize) -> Vec<usize> {
-    // TODO: Create n asynchronous tasks, each computing i * i
-    // TODO: Collect all JoinHandle
-    // TODO: Await each one to get result
-    todo!()
+    // 先提交全部任务再等待。依次读取句柄能保持输入顺序，任务仍可独立执行。
+    let tasks: Vec<JoinHandle<_>> = (0..n)
+        .map(|index| tokio::spawn(async move { index * index }))
+        .collect();
+    let mut squares = Vec::with_capacity(n);
+    for task in tasks {
+        squares.push(task.await.unwrap());
+    }
+    squares
 }
 
 /// Concurrently execute multiple "time-consuming" tasks (simulated with sleep), return all results.
@@ -25,10 +30,21 @@ pub async fn concurrent_squares(n: usize) -> Vec<usize> {
 ///
 /// Key: All tasks should execute concurrently, total duration should be close to single task duration, not sum of all tasks.
 pub async fn parallel_sleep_tasks(n: usize, duration_ms: u64) -> Vec<usize> {
-    // TODO: Create asynchronous task for each id in 0..n
-    // TODO: Each task sleeps specified duration and returns its own id
-    // TODO: Collect all results and sort
-    todo!()
+    let duration = Duration::from_millis(duration_ms);
+    let tasks: Vec<_> = (0..n)
+        .map(|id| {
+            tokio::spawn(async move {
+                // 等待 Tokio 定时器期间，运行线程能继续轮询其他任务。
+                sleep(duration).await;
+                id
+            })
+        })
+        .collect();
+    let mut ids = Vec::with_capacity(n);
+    for task in tasks {
+        ids.push(task.await.unwrap()); // 句柄按 ID 创建，因此结果天然有序。
+    }
+    ids
 }
 
 #[cfg(test)]

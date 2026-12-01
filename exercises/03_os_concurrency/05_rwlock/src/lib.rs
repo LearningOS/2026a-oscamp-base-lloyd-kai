@@ -23,7 +23,8 @@
 //!   until the writer runs.
 //!
 //! ## State (single atomic)
-//! We use one `AtomicU32`: low bits = reader count, two flags = writer holding / writer waiting.
+//! We use one `AtomicU32`: low 15 bits count readers, bit 15 marks an active
+//! writer, and the upper 16 bits count waiting writers.
 //! All logic is implemented with compare_exchange and load/store; no use of `std::sync::RwLock`.
 
 use std::cell::UnsafeCell;
@@ -31,11 +32,11 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Maximum number of concurrent readers (fits in state bits).
-const READER_MASK: u32 = (1 << 30) - 1;
+const READER_MASK: u32 = (1 << 15) - 1;
 /// Bit set when a writer holds the lock.
-const WRITER_HOLDING: u32 = 1 << 30;
-/// Bit set when at least one writer is waiting (writer-priority: block new readers).
-const WRITER_WAITING: u32 = 1 << 31;
+const WRITER_HOLDING: u32 = 1 << 15;
+const WAITING_WRITER: u32 = 1 << 16;
+const WAITING_MASK: u32 = u32::MAX << 16;
 
 /// Writer-priority read-write lock. Implemented from scratch; does not use `std::sync::RwLock`.
 pub struct RwLock<T> {
@@ -43,6 +44,7 @@ pub struct RwLock<T> {
     data: UnsafeCell<T>,
 }
 
+// 写守卫移交独占访问权需要 T: Send，多个读守卫同时借用还需要 T: Sync。
 unsafe impl<T: Send> Send for RwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
 
@@ -55,27 +57,50 @@ impl<T> RwLock<T> {
     }
 
     /// Acquire a read lock. Blocks (spins) until no writer holds and no writer is waiting (writer-priority).
-    ///
-    /// TODO: Implement read lock acquisition
-    /// 1. In a loop, load state (Acquire).
-    /// 2. If WRITER_HOLDING or WRITER_WAITING is set, spin_loop and continue (writer-priority: no new readers while writer waits).
-    /// 3. If reader count (state & READER_MASK) is already READER_MASK, spin and continue.
-    /// 4. Try compare_exchange(s, s + 1, AcqRel, Acquire); on success return RwLockReadGuard { lock: self }.
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        // TODO
-        todo!()
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            // CAS 同时验证没有写者并递增读者数，堵住“检查后写者刚好排队”的竞态。
+            if state & (WRITER_HOLDING | WAITING_MASK) == 0
+                && state & READER_MASK < READER_MASK
+                && self
+                    .state
+                    .compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return RwLockReadGuard { lock: self };
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Acquire the write lock. Blocks until no readers and no other writer.
-    ///
-    /// TODO: Implement write lock acquisition (writer-priority)
-    /// 1. Set WRITER_WAITING first: fetch_or(WRITER_WAITING, Release) so new readers will block.
-    /// 2. In a loop: load state; if any readers (READER_MASK) or WRITER_HOLDING, spin_loop and continue.
-    /// 3. Try compare_exchange(WRITER_WAITING, WRITER_HOLDING, ...) to take the lock; or compare_exchange(0, WRITER_HOLDING, ...) if a writer just released.
-    /// 4. On success return RwLockWriteGuard { lock: self }.
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        // TODO
-        todo!()
+        // 一进来就登记等待者，阻止新读者。计数可保留其余写者的等待状态。
+        while self
+            .state
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                (state & WAITING_MASK != WAITING_MASK).then(|| state + WAITING_WRITER)
+            })
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            if state & (WRITER_HOLDING | READER_MASK) == 0 {
+                // 在同一次 CAS 中从“等待”变成“持有”。位图里的其他写者继续等待。
+                let next = (state - WAITING_WRITER) | WRITER_HOLDING;
+                if self
+                    .state
+                    .compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return RwLockWriteGuard { lock: self };
+                }
+            }
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -84,21 +109,19 @@ pub struct RwLockReadGuard<'a, T> {
     lock: &'a RwLock<T>,
 }
 
-// TODO: Implement Deref for RwLockReadGuard
-// Return shared reference to data: unsafe { &*self.lock.data.get() }
 impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        // 计入读者数的期间，没有写者能取得这段数据的可变引用。
+        unsafe { &*self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop for RwLockReadGuard
-// Decrement reader count: self.lock.state.fetch_sub(1, Ordering::Release)
 impl<T> Drop for RwLockReadGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        // 最后一位读者离开后，写者才能取得独占权。
+        self.lock.state.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -107,29 +130,26 @@ pub struct RwLockWriteGuard<'a, T> {
     lock: &'a RwLock<T>,
 }
 
-// TODO: Implement Deref for RwLockWriteGuard
-// Return shared reference: unsafe { &*self.lock.data.get() }
 impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        todo!()
+        // 写锁已排除其他守卫，借用当前守卫可以共享读取它的数据。
+        unsafe { &*self.lock.data.get() }
     }
 }
 
-// TODO: Implement DerefMut for RwLockWriteGuard
-// Return mutable reference: unsafe { &mut *self.lock.data.get() }
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        todo!()
+        // 独占守卫的可变借用防止产生同一数据的多个活跃可变引用。
+        unsafe { &mut *self.lock.data.get() }
     }
 }
 
-// TODO: Implement Drop for RwLockWriteGuard
-// Clear writer bits so lock is free: self.lock.state.fetch_and(!(WRITER_HOLDING | WRITER_WAITING), Ordering::Release)
 impl<T> Drop for RwLockWriteGuard<'_, T> {
     fn drop(&mut self) {
-        todo!()
+        // 只清除持有位。仍在等待的写者继续优先，且下一次 Acquire 可见本次写入。
+        self.lock.state.fetch_and(!WRITER_HOLDING, Ordering::Release);
     }
 }
 

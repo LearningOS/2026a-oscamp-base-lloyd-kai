@@ -16,11 +16,22 @@ use std::thread;
 ///
 /// Hint: Use `Arc<Mutex<usize>>` as the shared counter.
 pub fn concurrent_counter(n_threads: usize, count_per_thread: usize) -> usize {
-    // TODO: Create Arc<Mutex<usize>> with initial value 0
-    // TODO: Spawn n_threads threads
-    // TODO: In each thread, lock() and increment count_per_thread times
-    // TODO: Join all threads, return final value
-    todo!()
+    // Arc 让所有线程持有同一个计数器，Mutex 让读、加一、写回形成一个临界区。
+    let counter = Arc::new(Mutex::new(0));
+    let mut workers = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let counter = Arc::clone(&counter);
+        workers.push(thread::spawn(move || {
+            for _ in 0..count_per_thread {
+                *counter.lock().unwrap() += 1; // 临时守卫在这条语句结束时释放锁。
+            }
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap(); // 确保取到的是所有增量都完成后的值。
+    }
+    let total = *counter.lock().unwrap();
+    total
 }
 
 /// Add elements to a shared vector concurrently using multiple threads.
@@ -29,10 +40,21 @@ pub fn concurrent_counter(n_threads: usize, count_per_thread: usize) -> usize {
 ///
 /// Hint: Use `Arc<Mutex<Vec<usize>>>`.
 pub fn concurrent_collect(n_threads: usize) -> Vec<usize> {
-    // TODO: Create Arc<Mutex<Vec<usize>>>
-    // TODO: Each thread pushes its own id
-    // TODO: After joining all threads, sort the result and return
-    todo!()
+    let items = Arc::new(Mutex::new(Vec::with_capacity(n_threads)));
+    let mut workers = Vec::with_capacity(n_threads);
+    for id in 0..n_threads {
+        let items = Arc::clone(&items);
+        workers.push(thread::spawn(move || {
+            items.lock().unwrap().push(id); // 锁也保护 Vec 的长度和底层存储。
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    // 工作线程的 Arc 都已释放。取回原向量，按 ID 排序以消除调度顺序的影响。
+    let mut result = Arc::try_unwrap(items).unwrap().into_inner().unwrap();
+    result.sort_unstable();
+    result
 }
 
 #[cfg(test)]

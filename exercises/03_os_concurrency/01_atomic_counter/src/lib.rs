@@ -25,20 +25,18 @@ impl AtomicCounter {
     ///
     /// Hint: use `fetch_add` with `Ordering::Relaxed`
     pub fn increment(&self) -> u64 {
-        // TODO
-        todo!()
+        // 不可分割地读、改、写计数。这里只关心数值，所以 Relaxed 已经足够。
+        self.value.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Atomically decrements by 1, returns the value **before** decrement.
     pub fn decrement(&self) -> u64 {
-        // TODO
-        todo!()
+        self.value.fetch_sub(1, Ordering::Relaxed) // 与加法一样，返回修改前的值。
     }
 
     /// Gets the current value.
     pub fn get(&self) -> u64 {
-        // TODO
-        todo!()
+        self.value.load(Ordering::Relaxed) // 此处不通过计数同步其他内存访问。
     }
 
     /// Atomic CAS (Compare-And-Swap) operation.
@@ -47,8 +45,9 @@ impl AtomicCounter {
     ///
     /// Hint: use `compare_exchange` with success ordering `Ordering::AcqRel` and failure ordering `Ordering::Acquire`
     pub fn compare_and_swap(&self, expected: u64, new_val: u64) -> Result<u64, u64> {
-        // TODO
-        todo!()
+        // 成功时 CAS 既读又写，具备 Acquire 和 Release。失败时只有读取。
+        self.value
+            .compare_exchange(expected, new_val, Ordering::AcqRel, Ordering::Acquire)
     }
 
     /// Multiply the value atomically using a CAS loop.
@@ -56,13 +55,15 @@ impl AtomicCounter {
     ///
     /// Hint: read current value in loop, compute new value, try CAS to update, retry on failure.
     pub fn fetch_multiply(&self, multiplier: u64) -> u64 {
-        // TODO: CAS loop
-        // loop {
-        //     let current = ...
-        //     let new = current * multiplier;
-        //     match self.compare_and_swap(current, new) { ... }
-        // }
-        todo!()
+        let mut current = self.get();
+        loop {
+            // 和原子加减一样保留低 64 位。若 CAS 输给其他线程，用观察到的新值重算。
+            let next = current.wrapping_mul(multiplier);
+            match self.compare_and_swap(current, next) {
+                Ok(previous) => return previous,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
